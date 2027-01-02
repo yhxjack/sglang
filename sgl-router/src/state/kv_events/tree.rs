@@ -107,7 +107,8 @@
 //! `medium` this build cannot rank is dropped rather than filed under a
 //! guess, while a removal tagged with one clears every tier. See [`Tiers`].
 
-use std::collections::{HashMap, HashSet};
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 use std::time::Instant;
@@ -907,11 +908,11 @@ impl TreeState {
 
     /// Detach `start` and walk up, pruning every ancestor that becomes
     /// empty + childless. Iterative — chains can be long.
-    fn prune_cascade(&mut self, start: NodeId) {
+    fn prune_cascade(&mut self, start: NodeId) -> Option<NodeId> {
         let mut cursor = start;
         loop {
             if cursor == ROOT_ID {
-                return;
+                return None;
             }
             // Peek at the node before removal so we know its parent + hash.
             let (parent_id, block_hash) = match self.nodes.get(&cursor) {
@@ -922,10 +923,10 @@ impl TreeState {
                             cursor,
                             "tree invariant violation: non-root node has no parent; aborting prune",
                         );
-                        return;
+                        return None;
                     }
                 },
-                None => return,
+                None => return None,
             };
             // Confirm prune precondition (cheap defensive check).
             let prunable = self
@@ -934,7 +935,7 @@ impl TreeState {
                 .map(|n| n.workers.is_empty() && n.children.is_empty())
                 .unwrap_or(false);
             if !prunable {
-                return;
+                return None;
             }
             // Detach from parent's children map.
             if let Some(parent) = self.nodes.get_mut(&parent_id) {
@@ -958,7 +959,7 @@ impl TreeState {
                 .map(|n| cursor != ROOT_ID && n.workers.is_empty() && n.children.is_empty())
                 .unwrap_or(false);
             if !parent_prunable {
-                return;
+                return (cursor != ROOT_ID).then_some(cursor);
             }
         }
     }
@@ -1133,42 +1134,37 @@ impl TreeState {
         count_before - self.nodes.len()
     }
 
-    /// Timestamp + shard-local id of the LRU leaf, for global eviction
-    /// ordering; `None` if the shard has no leaves. Millisecond ties break
-    /// by `NodeId`, and `last_used` is read `Relaxed` — approximate
-    /// freshness is fine for eviction.
-    fn lru_leaf(&self) -> Option<(u64, NodeId)> {
-        let mut oldest: Option<(u64, NodeId)> = None;
+    /// Append `(last_used, node_id, shard_idx)` for every non-root leaf in
+    /// this shard to `out` for building the global eviction min-heap.
+    fn collect_leaves(&self, shard_idx: usize, out: &mut Vec<Reverse<(u64, NodeId, usize)>>) {
         for (&id, n) in &self.nodes {
-            if id == ROOT_ID || !n.children.is_empty() {
-                continue;
-            }
-            let ts = n.last_used.load(Ordering::Relaxed);
-            match oldest {
-                None => oldest = Some((ts, id)),
-                Some((cur_ts, cur_id)) if (ts, id) < (cur_ts, cur_id) => oldest = Some((ts, id)),
-                _ => {}
+            if id != ROOT_ID && n.children.is_empty() {
+                out.push(Reverse((
+                    n.last_used.load(Ordering::Relaxed),
+                    id,
+                    shard_idx,
+                )));
             }
         }
-        oldest
     }
 
     /// Force-evict the leaf with shard-local id `victim` and cascade-prune.
-    /// Returns the number of nodes removed, or 0 if the node is gone or is
-    /// no longer a leaf (raced away between selection and eviction).
+    /// Returns `(dropped, new_leaf)`: the number of nodes removed (0 if the
+    /// node is gone or no longer a leaf) and the `(last_used, node_id)` of
+    /// the surviving ancestor if pruning exposed it as a new leaf.
     ///
     /// Eviction intentionally evicts, so the carriers are dropped even though
     /// they still hold the block. They are drained rather than cleared so each
     /// one's tiers can be released through `account_remove`, keeping the
     /// occupancy gauge in step, and so the cascade precondition holds.
-    fn evict_leaf(&mut self, victim: NodeId) -> usize {
+    fn evict_leaf(&mut self, victim: NodeId) -> (usize, Option<(u64, NodeId)>) {
         let is_leaf = self
             .nodes
             .get(&victim)
             .map(|n| n.children.is_empty())
             .unwrap_or(false);
         if !is_leaf {
-            return 0;
+            return (0, None);
         }
         let count_before = self.nodes.len();
         let carriers: Vec<(KvWorkerId, Tiers)> = match self.nodes.get_mut(&victim) {
@@ -1178,8 +1174,20 @@ impl TreeState {
         for (worker, held) in &carriers {
             self.account_remove(worker, *held);
         }
-        self.prune_cascade(victim);
-        count_before - self.nodes.len()
+        let stopped_at = self.prune_cascade(victim);
+        let dropped = count_before - self.nodes.len();
+        let new_leaf = if dropped > 0 {
+            stopped_at.and_then(|parent_id| {
+                let parent = self.nodes.get(&parent_id)?;
+                parent
+                    .children
+                    .is_empty()
+                    .then(|| (parent.last_used.load(Ordering::Relaxed), parent_id))
+            })
+        } else {
+            None
+        };
+        (dropped, new_leaf)
     }
 }
 
@@ -1804,36 +1812,53 @@ impl HashTree {
             }
         }
 
-        // Phase 2: evict the globally-oldest leaf one at a time. Bound the
-        // loop by the total node count so a degenerate tree can't spin.
-        let mut iters = 0usize;
-        let max_iters = remaining.saturating_add(1);
-        while remaining > max_size && iters < max_iters {
-            iters += 1;
-            // Oldest leaf globally; (ts, node id, shard) makes it
-            // deterministic under ties.
-            let mut target: Option<(u64, NodeId, usize)> = None;
-            for (idx, shard) in self.shards.iter().enumerate() {
-                if let Some((ts, id)) = shard.read().lru_leaf() {
-                    let cand = (ts, id, idx);
-                    match target {
-                        None => target = Some(cand),
-                        Some(cur) if cand < cur => target = Some(cand),
-                        _ => {}
-                    }
-                }
-            }
-            let Some((_, victim, idx)) = target else {
+        // Phase 2: build one global min-heap over all current leaves in O(N),
+        // then evict the oldest leaf at a time, re-inserting any surviving
+        // ancestor that cascade pruning exposes as a new leaf. Ordering by
+        // (ts, node id, shard) keeps tie-breaking deterministic across shards.
+        let mut leaves = Vec::new();
+        for (idx, shard) in self.shards.iter().enumerate() {
+            shard.read().collect_leaves(idx, &mut leaves);
+        }
+        let mut heap = BinaryHeap::from(leaves);
+        let max_requeues = remaining;
+        let mut requeues = 0usize;
+
+        while remaining > max_size {
+            let Some(Reverse((ts, victim, idx))) = heap.pop() else {
                 break; // no leaves anywhere
             };
-            let dropped = self.shards[idx].write().evict_leaf(victim);
+            let mut shard = self.shards[idx].write();
+            let Some(node) = shard.nodes.get(&victim) else {
+                continue;
+            };
+            if !node.children.is_empty() {
+                continue;
+            }
+            // A concurrent reader may have bumped `last_used` since this leaf
+            // entered the heap; re-enqueue if a colder leaf is now ahead of it.
+            let actual_ts = node.last_used.load(Ordering::Relaxed);
+            if actual_ts > ts
+                && requeues < max_requeues
+                && heap
+                    .peek()
+                    .is_some_and(|Reverse(next)| (actual_ts, victim, idx) > *next)
+            {
+                requeues += 1;
+                drop(shard);
+                heap.push(Reverse((actual_ts, victim, idx)));
+                continue;
+            }
+            let (dropped, new_leaf) = shard.evict_leaf(victim);
+            drop(shard);
             if dropped == 0 {
-                // The chosen leaf is no longer a leaf. Re-scan on the next
-                // iteration rather than spin on a stale pick.
                 continue;
             }
             pruned += dropped;
             remaining -= dropped;
+            if let Some((parent_ts, parent_id)) = new_leaf {
+                heap.push(Reverse((parent_ts, parent_id, idx)));
+            }
         }
         pruned
     }
@@ -3180,6 +3205,136 @@ mod tests {
             let m = tree.match_prefix(None, &[r * 1000, r * 1000 + 1]);
             assert_eq!(m.matched_blocks, 2, "chain {r} must match fully");
             assert_eq!(m.workers(), workers(&[&a]));
+        }
+    }
+
+    /// Min-heap eviction must match global full-rescan LRU in eviction order,
+    /// tie-breaking `(ts, node_id, shard_idx)`, parent-to-leaf promotion,
+    /// occupancy accounting, and surviving tree topology across all shards.
+    #[test]
+    fn eviction_heap_matches_global_lru_reference_across_shards() {
+        let evict_lru_reference = |tree: &HashTree, max_size: usize| -> usize {
+            let mut remaining = tree.node_count();
+            if remaining <= max_size {
+                return 0;
+            }
+            let mut pruned = 0usize;
+            for shard in &tree.shards {
+                let dropped = shard.write().drop_empty_leaves();
+                pruned += dropped;
+                remaining -= dropped;
+                if remaining <= max_size {
+                    return pruned;
+                }
+            }
+            while remaining > max_size {
+                let mut target: Option<(u64, NodeId, usize)> = None;
+                for (idx, shard) in tree.shards.iter().enumerate() {
+                    let st = shard.read();
+                    for (&id, n) in &st.nodes {
+                        if id == ROOT_ID || !n.children.is_empty() {
+                            continue;
+                        }
+                        let cand = (n.last_used.load(Ordering::Relaxed), id, idx);
+                        if target.is_none_or(|cur| cand < cur) {
+                            target = Some(cand);
+                        }
+                    }
+                }
+                let Some((_, victim, idx)) = target else {
+                    break;
+                };
+                let (dropped, _) = tree.shards[idx].write().evict_leaf(victim);
+                if dropped == 0 {
+                    continue;
+                }
+                pruned += dropped;
+                remaining -= dropped;
+            }
+            pruned
+        };
+
+        let build_twin_trees = || {
+            let a = HashTree::new();
+            let b = HashTree::new();
+            let w0 = worker("http://w0", 0);
+            let w1 = worker("http://w1", 1);
+            let w2 = worker("http://w2", 0);
+
+            for g in 0..80i64 {
+                let base = g * 100 + 1;
+                let shared = [base, base + 1, base + 2];
+                let branch_a = [base, base + 1, base + 2, base + 3];
+                let branch_b = [base, base + 1, base + 2, base + 4, base + 5];
+                for t in [&a, &b] {
+                    t.insert(&w0, None, &shared);
+                    t.insert(&w1, None, &branch_a);
+                    if g % 2 == 0 {
+                        t.insert(&w2, None, &branch_b);
+                    }
+                }
+            }
+            // Assign deterministic timestamps (including ties and parents newer
+            // than their children) identically to both trees.
+            for idx in 0..N_SHARDS {
+                let sa = a.shards[idx].read();
+                let sb = b.shards[idx].read();
+                for (&id, na) in &sa.nodes {
+                    let ts = if na.children.is_empty() {
+                        (id % 7) * 10
+                    } else {
+                        ((id % 5) + 4) * 10
+                    };
+                    na.last_used.store(ts, Ordering::Relaxed);
+                    sb.nodes[&id].last_used.store(ts, Ordering::Relaxed);
+                }
+            }
+            (a, b)
+        };
+
+        let canonical_state = |tree: &HashTree| {
+            let mut state = std::collections::BTreeMap::new();
+            for (idx, shard) in tree.shards.iter().enumerate() {
+                let st = shard.read();
+                for (&id, n) in &st.nodes {
+                    if id == ROOT_ID {
+                        continue;
+                    }
+                    let workers: std::collections::BTreeMap<_, _> = n
+                        .workers
+                        .iter()
+                        .map(|(w, t)| ((w.url.clone(), w.dp_rank), t.bits()))
+                        .collect();
+                    let children: std::collections::BTreeMap<_, _> =
+                        n.children.iter().map(|(&h, &cid)| (h, cid)).collect();
+                    state.insert((idx, id), (n.block_hash, n.parent, workers, children));
+                }
+            }
+            state
+        };
+
+        for cap in [250usize, 120, 40, 1, 0] {
+            let (heap_tree, ref_tree) = build_twin_trees();
+            let evicted_heap = heap_tree.evict_lru(cap);
+            let evicted_ref = evict_lru_reference(&ref_tree, cap);
+
+            assert_eq!(evicted_heap, evicted_ref, "evicted mismatch at cap={cap}");
+            assert_eq!(
+                heap_tree.node_count(),
+                ref_tree.node_count(),
+                "node_count mismatch at cap={cap}"
+            );
+            assert_eq!(
+                heap_tree.tier_occupancy(),
+                ref_tree.tier_occupancy(),
+                "tier_occupancy mismatch at cap={cap}"
+            );
+            assert_eq!(
+                canonical_state(&heap_tree),
+                canonical_state(&ref_tree),
+                "surviving tree state mismatch at cap={cap}"
+            );
+            assert!(heap_tree.debug_no_empty_carrier());
         }
     }
 }
